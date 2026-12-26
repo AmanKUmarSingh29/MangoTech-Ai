@@ -1,65 +1,101 @@
 import { NextRequest, NextResponse } from "next/server";
+import { and, eq, gt, isNull } from "drizzle-orm";
 import { db } from "@/db";
-import { documents, quizzes } from "@/db/schema";
-import { eq, desc } from "drizzle-orm";
-import { generateQuiz } from "@/lib/ai";
+import { users, passwordResetTokens } from "@/db/schema";
+import {
+  hashToken,
+  hashPassword,
+  revokeAllUserSessions,
+  AUTH_COOKIE_NAME,
+  sessionCookieOptions,
+} from "@/lib/auth";
+import { validatePassword } from "@/lib/validation";
 
-export async function GET(
-  _req: NextRequest,
-  { params }: { params: Promise<{ id: string }> }
-) {
-  const { id } = await params;
-  const docId = parseInt(id);
-
-  const docQuizzes = await db
-    .select()
-    .from(quizzes)
-    .where(eq(quizzes.documentId, docId))
-    .orderBy(desc(quizzes.createdAt));
-
-  return NextResponse.json(docQuizzes);
-}
-
-export async function POST(
-  _req: NextRequest,
-  { params }: { params: Promise<{ id: string }> }
-) {
-  const { id } = await params;
-  const docId = parseInt(id);
-
-  const [doc] = await db
-    .select()
-    .from(documents)
-    .where(eq(documents.id, docId));
-
-  if (!doc) {
-    return NextResponse.json({ error: "Document not found" }, { status: 404 });
-  }
-
+export async function POST(req: NextRequest) {
   try {
-    const questions = await generateQuiz(doc.content, 10);
+    const body = await req.json().catch(() => ({}));
+    const { token, password } = body as { token?: string; password?: string };
 
-    if (questions.length === 0) {
+    if (!token || typeof token !== "string") {
       return NextResponse.json(
-        { error: "Could not generate questions from this document" },
+        { error: "A valid reset token is required" },
         { status: 400 }
       );
     }
 
-    const [quiz] = await db
-      .insert(quizzes)
-      .values({
-        documentId: docId,
-        title: `Quiz: ${doc.title}`,
-        questions,
-      })
-      .returning();
+    const passwordCheck = validatePassword(password);
+    if (!passwordCheck.valid) {
+      return NextResponse.json(
+        { error: `Password is too weak: ${passwordCheck.errors.join(", ")}` },
+        { status: 400 }
+      );
+    }
 
-    return NextResponse.json(quiz, { status: 201 });
+    const [record] = await db
+      .select()
+      .from(passwordResetTokens)
+      .where(
+        and(
+          eq(passwordResetTokens.tokenHash, hashToken(token)),
+          isNull(passwordResetTokens.usedAt),
+          gt(passwordResetTokens.expiresAt, new Date())
+        )
+      );
+
+    if (!record) {
+      return NextResponse.json(
+        {
+          error:
+            "This password reset link is invalid or has expired. Please request a new one.",
+        },
+        { status: 400 }
+      );
+    }
+
+    const [user] = await db
+      .select({ id: users.id })
+      .from(users)
+      .where(eq(users.id, record.userId));
+
+    if (!user) {
+      return NextResponse.json(
+        { error: "Account no longer exists" },
+        { status: 404 }
+      );
+    }
+
+    const passwordHash = await hashPassword(password as string);
+
+    await db
+      .update(users)
+      .set({ passwordHash, updatedAt: new Date() })
+      .where(eq(users.id, user.id));
+
+    // Single-use token + kill every existing session (including the attacker's
+    // if the account was compromised).
+    await db
+      .update(passwordResetTokens)
+      .set({ usedAt: new Date() })
+      .where(eq(passwordResetTokens.id, record.id));
+
+    await revokeAllUserSessions(user.id);
+
+    const response = NextResponse.json({
+      message: "Password updated successfully. Please sign in again.",
+    });
+
+    response.cookies.set({
+      name: AUTH_COOKIE_NAME,
+      value: "",
+      ...sessionCookieOptions(),
+      maxAge: 0,
+    });
+
+    return response;
   } catch (error) {
-    console.error("Quiz generation error:", error);
+    console.error("Reset password error:", error);
     return NextResponse.json(
-      { error: "Failed to generate quiz" },
+      { error: "Could not reset the password. Please try again." },
       { status: 500 }
     );
   }

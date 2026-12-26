@@ -11,7 +11,12 @@ export function DeleteButton({ docId }: { docId: number }) {
   const handleDelete = async (e: React.MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
-    if (!confirm("Are you sure you want to delete this document?")) return;
+    if (
+      !confirm(
+        "Delete this document?\n\nIts summaries, quizzes, quiz history and chat conversation will be removed permanently. This cannot be undone."
+      )
+    )
+      return;
 
     setDeleting(true);
     try {

@@ -1,86 +1,70 @@
 import { NextRequest, NextResponse } from "next/server";
+import { eq } from "drizzle-orm";
 import { db } from "@/db";
-import { documents, qaMessages } from "@/db/schema";
-import { eq, asc } from "drizzle-orm";
-import { answerQuestion } from "@/lib/ai";
+import { users, emailVerificationTokens } from "@/db/schema";
+import {
+  requireUser,
+  randomToken,
+  hashToken,
+  UnauthorizedError,
+} from "@/lib/auth";
+import { sendVerificationEmail } from "@/lib/email";
+import { shouldExposeMagicLink } from "@/lib/dev-link";
+import { rateLimit, clientKey } from "@/lib/rate-limit";
 
-export async function GET(
-  _req: NextRequest,
-  { params }: { params: Promise<{ id: string }> }
-) {
-  const { id } = await params;
-  const docId = parseInt(id);
-
-  const messages = await db
-    .select()
-    .from(qaMessages)
-    .where(eq(qaMessages.documentId, docId))
-    .orderBy(asc(qaMessages.createdAt));
-
-  return NextResponse.json(messages);
-}
-
-export async function POST(
-  req: NextRequest,
-  { params }: { params: Promise<{ id: string }> }
-) {
-  const { id } = await params;
-  const docId = parseInt(id);
-  const { question } = await req.json();
-
-  if (!question || typeof question !== "string") {
+export async function POST(req: NextRequest) {
+  const limit = rateLimit(clientKey(req, "resend-verify"), 5, 15 * 60_000);
+  if (!limit.ok) {
     return NextResponse.json(
-      { error: "Question is required" },
-      { status: 400 }
+      { error: `Too many requests. Try again in ${limit.retryAfterSeconds}s.` },
+      { status: 429 }
     );
   }
-
-  const [doc] = await db
-    .select()
-    .from(documents)
-    .where(eq(documents.id, docId));
-
-  if (!doc) {
-    return NextResponse.json({ error: "Document not found" }, { status: 404 });
-  }
-
-  // Get conversation history
-  const history = await db
-    .select()
-    .from(qaMessages)
-    .where(eq(qaMessages.documentId, docId))
-    .orderBy(asc(qaMessages.createdAt));
 
   try {
-    // Save user question
-    await db.insert(qaMessages).values({
-      documentId: docId,
-      role: "user",
-      content: question,
+    const session = await requireUser();
+
+    const [user] = await db
+      .select({ id: users.id, name: users.name, email: users.email, emailVerified: users.emailVerified })
+      .from(users)
+      .where(eq(users.id, session.id));
+
+    if (!user) {
+      return NextResponse.json({ error: "Account not found" }, { status: 404 });
+    }
+
+    if (user.emailVerified) {
+      return NextResponse.json({
+        message: "This email address is already verified.",
+        alreadyVerified: true,
+      });
+    }
+
+    const token = randomToken();
+    await db.insert(emailVerificationTokens).values({
+      userId: user.id,
+      tokenHash: hashToken(token),
+      expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
     });
 
-    // Generate answer
-    const answer = await answerQuestion(
-      doc.content,
-      question,
-      history.map((m) => ({ role: m.role, content: m.content }))
-    );
+    const result = await sendVerificationEmail(user.email, user.name, token);
 
-    // Save assistant answer
-    const [savedAnswer] = await db
-      .insert(qaMessages)
-      .values({
-        documentId: docId,
-        role: "assistant",
-        content: answer,
-      })
-      .returning();
-
-    return NextResponse.json(savedAnswer, { status: 201 });
+    return NextResponse.json({
+      message: result.sent
+        ? "Verification email sent."
+        : "Verification link generated.",
+      emailSent: result.sent,
+      ...(shouldExposeMagicLink() && !result.sent
+        ? { verificationUrl: `/verify-email?token=${encodeURIComponent(token)}` }
+        : {}),
+    });
   } catch (error) {
-    console.error("Q&A error:", error);
+    if (error instanceof UnauthorizedError) {
+      return NextResponse.json({ error: error.message }, { status: 401 });
+    }
+    console.error("Resend verification error:", error);
     return NextResponse.json(
-      { error: "Failed to generate answer" },
+      { error: "Could not send the verification email." },
       { status: 500 }
     );
   }

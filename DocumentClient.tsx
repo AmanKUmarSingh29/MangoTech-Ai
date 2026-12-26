@@ -66,7 +66,8 @@ interface Attempt {
 
 interface Message {
   id: number;
-  documentId: number;
+  documentId?: number;
+  conversationId?: number;
   role: string;
   content: string;
   createdAt: Date;
@@ -80,18 +81,23 @@ export function DocumentClient({
   quizzes: initialQuizzes,
   attempts: initialAttempts,
   messages: initialMessages,
+  conversationId: initialConversationId,
 }: {
   document: Document;
   summaries: Summary[];
   quizzes: Quiz[];
   attempts: Attempt[];
   messages: Message[];
+  conversationId: number | null;
 }) {
   const [activeTab, setActiveTab] = useState<TabType>("overview");
   const [summariesState, setSummaries] = useState(initialSummaries);
   const [quizzesState, setQuizzes] = useState(initialQuizzes);
   const [attemptsState, setAttempts] = useState(initialAttempts);
   const [messagesState, setMessages] = useState(initialMessages);
+  const [conversationId, setConversationId] = useState<number | null>(
+    initialConversationId
+  );
 
   // Loading states
   const [summarizing, setSummarizing] = useState(false);
@@ -206,11 +212,13 @@ export function DocumentClient({
     setQuestion("");
 
     // Optimistic user message
+    const tempId = Date.now();
     setMessages((prev) => [
       ...prev,
       {
-        id: Date.now(),
+        id: tempId,
         documentId: doc.id,
+        conversationId: conversationId ?? undefined,
         role: "user",
         content: q,
         createdAt: new Date(),
@@ -224,8 +232,12 @@ export function DocumentClient({
         body: JSON.stringify({ question: q }),
       });
       if (res.ok) {
-        const answer = await res.json();
-        setMessages((prev) => [...prev, answer]);
+        const data = await res.json();
+        if (data.conversationId) setConversationId(data.conversationId);
+        setMessages((prev) => [
+          ...prev.filter((m) => m.id !== tempId),
+          data.assistantMessage ?? data,
+        ]);
       }
     } catch {
       setMessages((prev) => [
@@ -233,8 +245,10 @@ export function DocumentClient({
         {
           id: Date.now() + 1,
           documentId: doc.id,
+          conversationId: conversationId ?? undefined,
           role: "assistant",
-          content: "Sorry, I couldn't process your question. Please try again.",
+          content:
+            "Sorry, I couldn't process your question. Please try again.",
           createdAt: new Date(),
         },
       ]);
@@ -688,13 +702,23 @@ export function DocumentClient({
             {/* Chat Messages */}
             <div className="bg-dark-card border border-dark-border rounded-2xl overflow-hidden">
               <div className="p-4 border-b border-dark-border bg-dark-hover/30">
-                <h3 className="font-semibold flex items-center gap-2">
-                  <MessageSquare className="text-purple-400" size={20} />
-                  Ask Questions About This Document
-                </h3>
-                <p className="text-xs text-slate-500 mt-1">
-                  Ask anything about the content and get intelligent answers
-                </p>
+                <div className="flex items-start justify-between gap-4">
+                  <div>
+                    <h3 className="font-semibold flex items-center gap-2">
+                      <MessageSquare className="text-purple-400" size={20} />
+                      Ask Questions About This Document
+                    </h3>
+                    <p className="text-xs text-slate-500 mt-1">
+                      Answers are grounded in this PDF and saved to your private chat history.
+                    </p>
+                  </div>
+                  <Link
+                    href="/chat"
+                    className="flex-shrink-0 text-[11px] font-medium text-mango hover:underline whitespace-nowrap"
+                  >
+                    Open in AI Chatbot →
+                  </Link>
+                </div>
               </div>
 
               <div className="h-96 overflow-y-auto p-6 space-y-4">

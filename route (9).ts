@@ -1,42 +1,81 @@
 import { NextRequest, NextResponse } from "next/server";
+import { and, eq, gt, isNull } from "drizzle-orm";
 import { db } from "@/db";
-import { documents, summaries } from "@/db/schema";
-import { eq } from "drizzle-orm";
-import { summarizeText } from "@/lib/ai";
+import { users, emailVerificationTokens } from "@/db/schema";
+import { hashToken, getServerSession } from "@/lib/auth";
 
-export async function POST(
-  _req: NextRequest,
-  { params }: { params: Promise<{ id: string }> }
-) {
-  const { id } = await params;
-  const docId = parseInt(id);
-
-  const [doc] = await db
+async function consumeToken(token: string) {
+  const [record] = await db
     .select()
-    .from(documents)
-    .where(eq(documents.id, docId));
+    .from(emailVerificationTokens)
+    .where(
+      and(
+        eq(emailVerificationTokens.tokenHash, hashToken(token)),
+        isNull(emailVerificationTokens.usedAt),
+        gt(emailVerificationTokens.expiresAt, new Date())
+      )
+    );
 
-  if (!doc) {
-    return NextResponse.json({ error: "Document not found" }, { status: 404 });
+  if (!record) {
+    return { ok: false as const, error: "This verification link is invalid or has expired." };
   }
 
+  await db
+    .update(users)
+    .set({ emailVerified: true, updatedAt: new Date() })
+    .where(eq(users.id, record.userId));
+
+  await db
+    .update(emailVerificationTokens)
+    .set({ usedAt: new Date() })
+    .where(eq(emailVerificationTokens.id, record.id));
+
+  return { ok: true as const, userId: record.userId };
+}
+
+/** Direct link from the email — verifies then bounces back to the app. */
+export async function GET(req: NextRequest) {
+  const token = req.nextUrl.searchParams.get("token");
+  const base = req.nextUrl.origin;
+
+  if (!token) {
+    return NextResponse.redirect(`${base}/verify-email?status=missing`);
+  }
+
+  const result = await consumeToken(token);
+  if (!result.ok) {
+    return NextResponse.redirect(
+      `${base}/verify-email?status=error&message=${encodeURIComponent(result.error)}`
+    );
+  }
+  return NextResponse.redirect(`${base}/?verified=1`);
+}
+
+export async function POST(req: NextRequest) {
   try {
-    const result = await summarizeText(doc.content);
+    const body = await req.json().catch(() => ({}));
+    const { token } = body as { token?: string };
 
-    const [summary] = await db
-      .insert(summaries)
-      .values({
-        documentId: docId,
-        content: result.summary,
-        keyPoints: result.keyPoints,
-      })
-      .returning();
+    if (!token || typeof token !== "string") {
+      return NextResponse.json(
+        { error: "A verification token is required" },
+        { status: 400 }
+      );
+    }
 
-    return NextResponse.json(summary, { status: 201 });
+    const result = await consumeToken(token);
+    if (!result.ok) {
+      return NextResponse.json({ error: result.error }, { status: 400 });
+    }
+
+    return NextResponse.json({
+      message: "Email verified successfully",
+      verified: true,
+    });
   } catch (error) {
-    console.error("Summarization error:", error);
+    console.error("Verify email error:", error);
     return NextResponse.json(
-      { error: "Failed to generate summary" },
+      { error: "Could not verify the email address." },
       { status: 500 }
     );
   }

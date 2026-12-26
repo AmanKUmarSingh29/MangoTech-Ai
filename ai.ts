@@ -369,3 +369,107 @@ function builtInAnswer(text: string, question: string): string {
   const answer = `Based on the study material:\n\n${topParagraphs.join("\n\n")}\n\n💡 *This answer was extracted from the most relevant sections of your document.*`;
   return answer;
 }
+
+// ─── PERSONAL CHATBOT (general study assistant) ─────────────────────
+// Reuses the exact same OpenAI client/model configuration as the document
+// features above; only the system prompt differs (optional PDF context).
+
+export interface ChatTurn {
+  role: "user" | "assistant";
+  content: string;
+}
+
+export async function chatWithAI(
+  question: string,
+  history: ChatTurn[] = [],
+  documentContext?: { title: string; content: string } | null
+): Promise<string> {
+  const openai = getOpenAI();
+
+  const systemPrompt = documentContext
+    ? `You are MangoTech AI, a friendly expert study companion. Answer using the student's uploaded document "${documentContext.title}" as the primary source. Cite or quote it where useful. If the answer isn't in the document, say so and then help with your general knowledge.\n\nDOCUMENT CONTENT:\n${documentContext.content.slice(0, 10000)}`
+    : `You are MangoTech AI, a friendly expert study companion for students. Help with explanations, summaries, study plans, practice questions, formulas and exam strategy. Be concise, structured and encouraging. Use markdown lists and short headings where helpful.`;
+
+  if (openai) {
+    try {
+      const messages: { role: "system" | "user" | "assistant"; content: string }[] =
+        [{ role: "system", content: systemPrompt }];
+
+      for (const turn of history.slice(-12)) {
+        messages.push({ role: turn.role, content: turn.content });
+      }
+      messages.push({ role: "user", content: question });
+
+      const resp = await openai.chat.completions.create({
+        model: "gpt-3.5-turbo",
+        messages,
+        max_tokens: 1000,
+      });
+      return resp.choices[0].message.content?.trim() || fallbackChatAnswer(question, documentContext);
+    } catch (err) {
+      console.error("[chatWithAI] OpenAI error:", err);
+    }
+  }
+
+  return fallbackChatAnswer(question, documentContext);
+}
+
+/** Deterministic local answer used when OPENAI_API_KEY is absent/failing. */
+function fallbackChatAnswer(
+  question: string,
+  documentContext?: { title: string; content: string } | null
+): string {
+  if (documentContext) {
+    return builtInAnswer(documentContext.content, question);
+  }
+
+  const q = question.trim();
+  const keywords = (q.toLowerCase().match(/\b[a-z]{4,}\b/g) || [])
+    .filter(
+      (w) =>
+        ![
+          "what", "when", "where", "which", "who", "whom", "why", "how",
+          "does", "explain", "please", "could", "would", "should", "about",
+          "with", "this", "that", "from", "your", "myself",
+        ].includes(w)
+    )
+    .slice(0, 5);
+
+  const topic = keywords.length > 0 ? keywords.join(", ") : "your question";
+
+  return [
+    `**About "${topic}"**`,
+    ``,
+    `Here is a structured way to approach it:`,
+    ``,
+    `1. **Definition** — Start by stating precisely what the concept means and the problem it solves.`,
+    `2. **Core idea** — Identify the 2–3 principles that everything else depends on.`,
+    `3. **Worked example** — Apply those principles to one concrete example end-to-end.`,
+    `4. **Common mistakes** — Note where students usually go wrong and why.`,
+    `5. **Practice** — Upload the relevant PDF and use *Generate Quiz* to test recall.`,
+    ``,
+    `💡 For full model-generated answers, add \`OPENAI_API_KEY\` to your environment variables. For document-specific answers, open a PDF and use its **Q&A** tab or start a chat bound to that document.`,
+  ].join("\n");
+}
+
+/** Derives a short conversation title from the first user message. */
+export function generateChatTitle(firstMessage: string): string {
+  const clean = firstMessage
+    .replace(/\s+/g, " ")
+    .replace(/^["'(\[]+|["')\]]+$/g, "")
+    .trim();
+
+  if (!clean) return "New Chat";
+
+  // Strip leading question words for a tighter title.
+  const withoutLead = clean.replace(
+    /^(hey|hi|hello|please|can you|could you|would you|tell me|explain|what is|what are|how do|how to|why is|why do)\s+/i,
+    ""
+  );
+
+  const base = (withoutLead || clean).slice(0, 48);
+  const trimmed = base.trim();
+  const words = trimmed.split(" ");
+  const title = words.length > 7 ? words.slice(0, 7).join(" ") + "…" : trimmed;
+  return title.charAt(0).toUpperCase() + title.slice(1);
+}
